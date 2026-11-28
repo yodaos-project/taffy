@@ -27,6 +27,47 @@ use super::common::scrollable_overflow::{
 };
 use super::common::sizing_keyword::{SizingKeywordResolution, resolve_sizing_keyword};
 
+/// An axis bound is either specified or transferred from the other axis, so both share one value.
+#[derive(Clone, Copy)]
+enum FlexSizeConstraint {
+    /// No resolved bound on this axis.
+    Unset,
+    /// A bound resolved from the item's own style on this axis.
+    Specified(f32),
+    /// A bound derived from the opposite axis through an aspect ratio.
+    Transferred(f32),
+}
+
+impl FlexSizeConstraint {
+    /// Classifies a resolved bound by whether this axis had a specified value before transfer.
+    #[inline]
+    fn from_resolved(specified: Option<f32>, resolved: Option<f32>) -> Self {
+        match resolved {
+            Some(value) if specified.is_some() => Self::Specified(value),
+            Some(value) => Self::Transferred(value),
+            None => Self::Unset,
+        }
+    }
+
+    /// Returns only a bound resolved from the style on this axis.
+    #[inline]
+    fn specified(self) -> Option<f32> {
+        match self {
+            Self::Specified(value) => Some(value),
+            Self::Unset | Self::Transferred(_) => None,
+        }
+    }
+
+    /// Returns the resolved bound, including a transferred value.
+    #[inline]
+    fn resolved(self) -> Option<f32> {
+        match self {
+            Self::Specified(value) | Self::Transferred(value) => Some(value),
+            Self::Unset => None,
+        }
+    }
+}
+
 /// The intermediate results of a flexbox calculation for a single item
 struct FlexItem {
     /// The identifier for the associated node
@@ -41,9 +82,9 @@ struct FlexItem {
     /// keywords (`min-content`, `max-content`, `fit-content`, `fit-content(...)`, and `stretch`)
     size_style: Size<Dimension>,
     /// The minimum allowable size of this item
-    min_size: Size<Option<f32>>,
+    min_size: Size<FlexSizeConstraint>,
     /// The maximum allowable size of this item
-    max_size: Size<Option<f32>>,
+    max_size: Size<FlexSizeConstraint>,
     /// The aspect ratio of this item
     aspect_ratio: Option<f32>,
     /// The cross-alignment of this item
@@ -237,6 +278,12 @@ struct AlgoConstants {
 }
 
 impl AlgoConstants {
+    /// Item percentages use the initial definite main size. An intrinsic main size assigned
+    /// during layout does not make percentages resolve in that axis.
+    fn item_percentage_basis(&self) -> Size<Option<f32>> {
+        if self.has_definite_main_size { self.node_inner_size } else { self.node_inner_size.with_main(self.dir, None) }
+    }
+
     /// When a multi-line container requests a minimum number of lines (`flex-line-count`),
     /// definite cross-axis available space for measuring items is divided between the requested
     /// number of lines (after subtracting the cross-axis gaps between them).
@@ -272,20 +319,16 @@ pub fn compute_flexbox_layout(
     let box_sizing_adjustment =
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_sum } else { Size::ZERO };
 
-    let min_size = style
-        .min_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-        .maybe_apply_aspect_ratio(aspect_ratio)
-        .maybe_add(box_sizing_adjustment);
+    let preferred_size = style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis));
+    let (min_size, max_size) = preferred_size.transfer_aspect_ratio_constraints(
+        style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
+        style.max_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
+        aspect_ratio,
+    );
+    let min_size = min_size.maybe_add(box_sizing_adjustment);
+    let max_size = max_size.maybe_add(box_sizing_adjustment);
     let clamped_style_size = if inputs.sizing_mode == SizingMode::InherentSize {
-        style
-            .size()
-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+        preferred_size
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment)
             .maybe_clamp(min_size, max_size)
@@ -756,6 +799,14 @@ fn compute_constants(
     let container_size = Size::zero();
     let inner_container_size = Size::zero();
 
+    let preferred_size = aspect_ratio
+        .map_or(Size::NONE, |_| style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)));
+    let (min_size, max_size) = preferred_size.transfer_aspect_ratio_constraints(
+        style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
+        style.max_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
+        aspect_ratio,
+    );
+
     AlgoConstants {
         dir,
         layout_direction,
@@ -767,16 +818,8 @@ fn compute_constants(
         is_balance,
         #[cfg(feature = "flexbox_balance")]
         line_count,
-        min_size: style
-            .min_size()
-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment),
-        max_size: style
-            .max_size()
-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment),
+        min_size: min_size.maybe_add(box_sizing_adjustment),
+        max_size: max_size.maybe_add(box_sizing_adjustment),
         border,
         gap,
         content_box_inset,
@@ -833,14 +876,7 @@ fn generate_anonymous_flex_items(
     node: NodeId,
     constants: &AlgoConstants,
 ) -> Vec<FlexItem> {
-    // Percentage sizes of items resolve against the container's inner size, but only if that size
-    // is definite. A known main size which is derived from the container's own content is treated
-    // as indefinite here.
-    let percent_resolution_size = if constants.known_main_size_is_definite {
-        constants.node_inner_size
-    } else {
-        constants.node_inner_size.with_main(constants.dir, None)
-    };
+    let percent_basis = constants.item_percentage_basis();
 
     // Allocate once, for the child count, when the first item is generated (some children may not generate one)
     let child_count = tree.child_count(node);
@@ -863,23 +899,20 @@ fn generate_anonymous_flex_items(
             } else {
                 Size::ZERO
             };
+            let preferred_size = child_style.size().maybe_resolve(percent_basis, |val, basis| tree.calc(val, basis));
+            let min_size = child_style.min_size().maybe_resolve(percent_basis, |val, basis| tree.calc(val, basis));
+            let max_size = child_style.max_size().maybe_resolve(percent_basis, |val, basis| tree.calc(val, basis));
+            let (transferred_min, transferred_max) =
+                preferred_size.transfer_aspect_ratio_constraints(min_size, max_size, aspect_ratio);
             FlexItem {
                 node: child,
                 order: index as u32,
-                size: child_style
-                    .size()
-                    .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment),
+                size: preferred_size.maybe_apply_aspect_ratio(aspect_ratio).maybe_add(box_sizing_adjustment),
                 size_style: child_style.size(),
-                min_size: child_style
-                    .min_size()
-                    .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
-                    .maybe_add(box_sizing_adjustment),
-                max_size: child_style
-                    .max_size()
-                    .maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis))
-                    .maybe_add(box_sizing_adjustment),
+                min_size: min_size
+                    .zip_map(transferred_min.maybe_add(box_sizing_adjustment), FlexSizeConstraint::from_resolved),
+                max_size: max_size
+                    .zip_map(transferred_max.maybe_add(box_sizing_adjustment), FlexSizeConstraint::from_resolved),
                 aspect_ratio,
 
                 relative_inset: if child_style.position() == Position::Relative {
@@ -1016,10 +1049,8 @@ fn determine_flex_base_size(
         // Available space for child sizing (excluding the child's margins)
         // Min/max sizes transferred through the aspect ratio are taken into account here
         // https://github.com/w3c/csswg-drafts/issues/10997
-        let transferred_min_size = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio);
-        let transferred_max_size = child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio);
-        let child_min_cross = transferred_min_size.cross(dir);
-        let child_max_cross = transferred_max_size.cross(dir);
+        let child_min_cross = child.min_size.cross(dir).resolved();
+        let child_max_cross = child.max_size.cross(dir).resolved();
 
         // Clamp available space by min- and max- size
         let cross_axis_available_space: AvailableSpace = match available_space.cross(dir) {
@@ -1046,10 +1077,7 @@ fn determine_flex_base_size(
             // Clamp the definite cross size by the cross min/max sizes so that sizes
             // transferred through an intrinsic aspect ratio (e.g. for replaced elements)
             // are based on the used cross size.
-            ckd.set_cross(
-                dir,
-                ckd.cross(dir).maybe_clamp(transferred_min_size.cross(dir), transferred_max_size.cross(dir)),
-            );
+            ckd.set_cross(dir, ckd.cross(dir).maybe_clamp(child_min_cross, child_max_cross));
             if child.align_self == AlignSelf::STRETCH
                 && !child.margin_is_auto.cross_start(constants.dir)
                 && !child.margin_is_auto.cross_end(constants.dir)
@@ -1224,7 +1252,7 @@ fn determine_flex_base_size(
         //
         // See https://drafts.csswg.org/css-sizing-3/#min-percentage-contribution
         let style_min_main_size =
-            child.min_size.or(child.overflow.map(Overflow::maybe_into_automatic_min_size).into()).main(dir);
+            child.min_size.main(dir).specified().or(child.overflow.main(dir).maybe_into_automatic_min_size());
 
         child.resolved_minimum_main_size = style_min_main_size.unwrap_or_else(|| {
             let min_content_main_size = {
@@ -1245,7 +1273,7 @@ fn determine_flex_base_size(
             // 4.5. Automatic Minimum Size of Flex Items
             // https://www.w3.org/TR/css-flexbox-1/#min-size-auto
             let clamped_min_content_size =
-                min_content_main_size.maybe_min(child.size.main(dir)).maybe_min(transferred_max_size.main(dir));
+                min_content_main_size.maybe_min(child.size.main(dir)).maybe_min(child.max_size.main(dir).resolved());
             clamped_min_content_size.maybe_max(padding_border_axes_sums.main(dir))
         });
 
@@ -1254,10 +1282,11 @@ fn determine_flex_base_size(
         // https://github.com/w3c/csswg-drafts/issues/10997
         let hypothetical_inner_min_main = child
             .resolved_minimum_main_size
-            .maybe_max(transferred_min_size.main(constants.dir))
+            .maybe_max(child.min_size.main(constants.dir).resolved())
             .maybe_max(padding_border_axes_sums.main(constants.dir));
-        let hypothetical_inner_size =
-            child.flex_basis.maybe_clamp(Some(hypothetical_inner_min_main), transferred_max_size.main(constants.dir));
+        let hypothetical_inner_size = child
+            .flex_basis
+            .maybe_clamp(Some(hypothetical_inner_min_main), child.max_size.main(constants.dir).resolved());
         let hypothetical_outer_size = hypothetical_inner_size + child.margin.main_axis_sum(constants.dir);
 
         child.hypothetical_inner_size.set_main(constants.dir, hypothetical_inner_size);
@@ -1486,7 +1515,7 @@ fn determine_container_main_size(
                 let main_axis_gap = constants.gap.main(constants.dir);
                 let item_main_length = |child: &FlexItem| {
                     let padding_border_sum = (child.padding + child.border).main_axis_sum(constants.dir);
-                    (child.flex_basis.maybe_max(child.min_size.main(constants.dir))
+                    (child.flex_basis.maybe_max(child.min_size.main(constants.dir).specified())
                         + child.margin.main_axis_sum(constants.dir))
                     .max(padding_border_sum)
                 };
@@ -1548,7 +1577,7 @@ fn determine_container_main_size(
                             .iter()
                             .map(|child| {
                                 let padding_border_sum = (child.padding + child.border).main_axis_sum(constants.dir);
-                                (child.flex_basis.maybe_max(child.min_size.main(constants.dir))
+                                (child.flex_basis.maybe_max(child.min_size.main(constants.dir).specified())
                                     + child.margin.main_axis_sum(constants.dir))
                                 .max(padding_border_sum)
                             })
@@ -1567,10 +1596,10 @@ fn determine_container_main_size(
 
                 for line in lines.iter_mut() {
                     for item in line.items.iter_mut() {
-                        let style_min = item.min_size.main(constants.dir);
+                        let style_min = item.min_size.main(constants.dir).specified();
                         let margin_sum = item.margin.main_axis_sum(constants.dir);
                         let style_preferred = item.size.main(constants.dir);
-                        let style_max = item.max_size.main(constants.dir);
+                        let style_max = item.max_size.main(constants.dir).specified();
 
                         // The spec seems a bit unclear on this point (my initial reading was that the `.maybe_max(style_preferred)` should
                         // not be included here), however for row containers this matches both Chrome and Firefox as of 9th March 2023.
@@ -1629,8 +1658,8 @@ fn determine_container_main_size(
                                 let cross_axis_parent_size = constants.node_inner_size.cross(dir);
 
                                 // Available space for child sizing (excluding the child's margins)
-                                let child_min_cross = item.min_size.cross(dir);
-                                let child_max_cross = item.max_size.cross(dir);
+                                let child_min_cross = item.min_size.cross(dir).specified();
+                                let child_max_cross = item.max_size.cross(dir).specified();
                                 let cross_axis_available_space: AvailableSpace = available_space
                                     .cross(dir)
                                     .map_definite_value(|val| {
@@ -1648,15 +1677,11 @@ fn determine_container_main_size(
                                     // Clamp the definite cross size by the cross min/max sizes, as
                                     // `determine_flex_base_size` does: an item measured wider than its
                                     // max-width wraps onto fewer lines and under-reports its height.
-                                    let transferred_min_size =
-                                        item.min_size.maybe_apply_aspect_ratio(item.aspect_ratio);
-                                    let transferred_max_size =
-                                        item.max_size.maybe_apply_aspect_ratio(item.aspect_ratio);
                                     ckd.set_cross(
                                         dir,
                                         ckd.cross(dir).maybe_clamp(
-                                            transferred_min_size.cross(dir),
-                                            transferred_max_size.cross(dir),
+                                            item.min_size.cross(dir).resolved(),
+                                            item.max_size.cross(dir).resolved(),
                                         ),
                                     );
                                     if item.align_self == AlignSelf::STRETCH && ckd.cross(dir).is_none() {
@@ -1948,7 +1973,7 @@ fn resolve_flexible_lengths(line: &mut FlexLine, constants: &AlgoConstants) {
 
         let total_violation = line.items.iter_mut().filter(|child| !child.frozen).fold(0.0, |acc, child| -> f32 {
             let resolved_min_main: Option<f32> = child.resolved_minimum_main_size.into();
-            let max_main = child.max_size.main(constants.dir);
+            let max_main = child.max_size.main(constants.dir).specified();
             let clamped = child.target_size.main(constants.dir).maybe_clamp(resolved_min_main, max_main).max(0.0);
             child.violation = clamped - child.target_size.main(constants.dir);
             child.target_size.set_main(constants.dir, clamped);
@@ -2018,8 +2043,8 @@ fn determine_hypothetical_cross_size(
 
         // Sizes transferred through the aspect ratio clamp the hypothetical cross size
         // https://github.com/w3c/csswg-drafts/issues/10997
-        let transferred_min_cross = child.min_size.maybe_apply_aspect_ratio(child.aspect_ratio).cross(constants.dir);
-        let transferred_max_cross = child.max_size.maybe_apply_aspect_ratio(child.aspect_ratio).cross(constants.dir);
+        let transferred_min_cross = child.min_size.cross(constants.dir).resolved();
+        let transferred_max_cross = child.max_size.cross(constants.dir).resolved();
 
         let child_cross = child
             .size
@@ -2299,7 +2324,7 @@ fn determine_used_cross_size(
                         .maybe_add(box_sizing_adjustment);
 
                     (line_cross_size - child.margin.cross_axis_sum(constants.dir)).max(0.0).maybe_clamp(
-                        child.min_size.cross(constants.dir),
+                        child.min_size.cross(constants.dir).specified(),
                         max_size_ignoring_aspect_ratio.cross(constants.dir),
                     )
                 } else {
