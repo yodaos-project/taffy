@@ -44,10 +44,6 @@ struct FlexItem {
     min_size: Size<Option<f32>>,
     /// The maximum allowable size of this item
     max_size: Size<Option<f32>>,
-    /// Minimum size including any constraint transferred through the aspect ratio.
-    transferred_min_size: Size<Option<f32>>,
-    /// Maximum size including any constraint transferred through the aspect ratio.
-    transferred_max_size: Size<Option<f32>>,
     /// The aspect ratio of this item
     aspect_ratio: Option<f32>,
     /// The cross-alignment of this item
@@ -127,6 +123,46 @@ impl FlexItem {
     /// The size that the item's size styles exclude: padding + border for `box-sizing: content-box`, otherwise zero
     fn box_sizing_adjustment(&self, style: &impl CoreStyle) -> Size<f32> {
         if style.box_sizing() == BoxSizing::ContentBox { (self.padding + self.border).sum_axes() } else { Size::ZERO }
+    }
+
+    /// Returns the item's min/max sizes including constraints transferred through its aspect ratio.
+    #[inline]
+    fn size_constraints_with_ratio(
+        &self,
+        tree: &impl LayoutFlexboxContainer,
+        constants: &AlgoConstants,
+    ) -> (Size<Option<f32>>, Size<Option<f32>>) {
+        let Some(ratio) = self.aspect_ratio else {
+            return (self.min_size, self.max_size);
+        };
+        self.transfer_size_constraints(tree, constants.item_percentage_basis(), ratio)
+    }
+
+    /// Resolves and transfers the constraints for an item with a preferred aspect ratio.
+    #[inline(never)]
+    fn transfer_size_constraints(
+        &self,
+        tree: &impl LayoutFlexboxContainer,
+        percent_basis: Size<Option<f32>>,
+        ratio: f32,
+    ) -> (Size<Option<f32>>, Size<Option<f32>>) {
+        // A bound can transfer only when exactly one axis has a resolved constraint.
+        if self.min_size.width.is_some() == self.min_size.height.is_some()
+            && self.max_size.width.is_some() == self.max_size.height.is_some()
+        {
+            return (self.min_size, self.max_size);
+        }
+
+        let style = tree.get_flexbox_child_style(self.node);
+        let resolve_calc = |val, basis| tree.calc(val, basis);
+        let preferred_size = self.size_style.maybe_resolve(percent_basis, resolve_calc);
+        let (min_size, max_size) = preferred_size.transfer_aspect_ratio_constraints(
+            style.min_size().maybe_resolve(percent_basis, resolve_calc),
+            style.max_size().maybe_resolve(percent_basis, resolve_calc),
+            Some(ratio),
+        );
+        let adjustment = self.box_sizing_adjustment(&style);
+        (min_size.maybe_add(adjustment), max_size.maybe_add(adjustment))
     }
 
     /// Returns true if the item is a <https://www.w3.org/TR/css-overflow-3/#scroll-container>
@@ -241,6 +277,12 @@ struct AlgoConstants {
 }
 
 impl AlgoConstants {
+    /// Item percentages use the initial definite main size. An intrinsic main size assigned
+    /// during layout does not make percentages resolve in that axis.
+    fn item_percentage_basis(&self) -> Size<Option<f32>> {
+        if self.has_definite_main_size { self.node_inner_size } else { self.node_inner_size.with_main(self.dir, None) }
+    }
+
     /// When a multi-line container requests a minimum number of lines (`flex-line-count`),
     /// definite cross-axis available space for measuring items is divided between the requested
     /// number of lines (after subtracting the cross-axis gaps between them).
@@ -756,7 +798,8 @@ fn compute_constants(
     let container_size = Size::zero();
     let inner_container_size = Size::zero();
 
-    let preferred_size = style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis));
+    let preferred_size = aspect_ratio
+        .map_or(Size::NONE, |_| style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)));
     let (min_size, max_size) = preferred_size.transfer_aspect_ratio_constraints(
         style.min_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
         style.max_size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
@@ -832,14 +875,7 @@ fn generate_anonymous_flex_items(
     node: NodeId,
     constants: &AlgoConstants,
 ) -> Vec<FlexItem> {
-    // Percentage sizes of items resolve against the container's inner size, but only if that size
-    // is definite. A known main size which is derived from the container's own content is treated
-    // as indefinite here.
-    let percent_resolution_size = if constants.known_main_size_is_definite {
-        constants.node_inner_size
-    } else {
-        constants.node_inner_size.with_main(constants.dir, None)
-    };
+    let percent_basis = constants.item_percentage_basis();
 
     // Allocate once, for the child count, when the first item is generated (some children may not generate one)
     let child_count = tree.child_count(node);
@@ -862,14 +898,9 @@ fn generate_anonymous_flex_items(
             } else {
                 Size::ZERO
             };
-            let preferred_size =
-                child_style.size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis));
-            let min_size =
-                child_style.min_size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis));
-            let max_size =
-                child_style.max_size().maybe_resolve(percent_resolution_size, |val, basis| tree.calc(val, basis));
-            let (transferred_min_size, transferred_max_size) =
-                preferred_size.transfer_aspect_ratio_constraints(min_size, max_size, aspect_ratio);
+            let preferred_size = child_style.size().maybe_resolve(percent_basis, |val, basis| tree.calc(val, basis));
+            let min_size = child_style.min_size().maybe_resolve(percent_basis, |val, basis| tree.calc(val, basis));
+            let max_size = child_style.max_size().maybe_resolve(percent_basis, |val, basis| tree.calc(val, basis));
             FlexItem {
                 node: child,
                 order: index as u32,
@@ -877,8 +908,6 @@ fn generate_anonymous_flex_items(
                 size_style: child_style.size(),
                 min_size: min_size.maybe_add(box_sizing_adjustment),
                 max_size: max_size.maybe_add(box_sizing_adjustment),
-                transferred_min_size: transferred_min_size.maybe_add(box_sizing_adjustment),
-                transferred_max_size: transferred_max_size.maybe_add(box_sizing_adjustment),
                 aspect_ratio,
 
                 relative_inset: if child_style.position() == Position::Relative {
@@ -1015,8 +1044,9 @@ fn determine_flex_base_size(
         // Available space for child sizing (excluding the child's margins)
         // Min/max sizes transferred through the aspect ratio are taken into account here
         // https://github.com/w3c/csswg-drafts/issues/10997
-        let child_min_cross = child.transferred_min_size.cross(dir);
-        let child_max_cross = child.transferred_max_size.cross(dir);
+        let (transferred_min, transferred_max) = child.size_constraints_with_ratio(tree, constants);
+        let child_min_cross = transferred_min.cross(dir);
+        let child_max_cross = transferred_max.cross(dir);
 
         // Clamp available space by min- and max- size
         let cross_axis_available_space: AvailableSpace = match available_space.cross(dir) {
@@ -1239,7 +1269,7 @@ fn determine_flex_base_size(
             // 4.5. Automatic Minimum Size of Flex Items
             // https://www.w3.org/TR/css-flexbox-1/#min-size-auto
             let clamped_min_content_size =
-                min_content_main_size.maybe_min(child.size.main(dir)).maybe_min(child.transferred_max_size.main(dir));
+                min_content_main_size.maybe_min(child.size.main(dir)).maybe_min(transferred_max.main(dir));
             clamped_min_content_size.maybe_max(padding_border_axes_sums.main(dir))
         });
 
@@ -1248,11 +1278,10 @@ fn determine_flex_base_size(
         // https://github.com/w3c/csswg-drafts/issues/10997
         let hypothetical_inner_min_main = child
             .resolved_minimum_main_size
-            .maybe_max(child.transferred_min_size.main(constants.dir))
+            .maybe_max(transferred_min.main(constants.dir))
             .maybe_max(padding_border_axes_sums.main(constants.dir));
-        let hypothetical_inner_size = child
-            .flex_basis
-            .maybe_clamp(Some(hypothetical_inner_min_main), child.transferred_max_size.main(constants.dir));
+        let hypothetical_inner_size =
+            child.flex_basis.maybe_clamp(Some(hypothetical_inner_min_main), transferred_max.main(constants.dir));
         let hypothetical_outer_size = hypothetical_inner_size + child.margin.main_axis_sum(constants.dir);
 
         child.hypothetical_inner_size.set_main(constants.dir, hypothetical_inner_size);
@@ -1643,12 +1672,12 @@ fn determine_container_main_size(
                                     // Clamp the definite cross size by the cross min/max sizes, as
                                     // `determine_flex_base_size` does: an item measured wider than its
                                     // max-width wraps onto fewer lines and under-reports its height.
+                                    let (transferred_min, transferred_max) =
+                                        item.size_constraints_with_ratio(tree, constants);
                                     ckd.set_cross(
                                         dir,
-                                        ckd.cross(dir).maybe_clamp(
-                                            item.transferred_min_size.cross(dir),
-                                            item.transferred_max_size.cross(dir),
-                                        ),
+                                        ckd.cross(dir)
+                                            .maybe_clamp(transferred_min.cross(dir), transferred_max.cross(dir)),
                                     );
                                     if item.align_self == AlignSelf::STRETCH && ckd.cross(dir).is_none() {
                                         ckd.set_cross(dir, cross_axis_available_space.into_option());
@@ -2009,8 +2038,9 @@ fn determine_hypothetical_cross_size(
 
         // Sizes transferred through the aspect ratio clamp the hypothetical cross size
         // https://github.com/w3c/csswg-drafts/issues/10997
-        let transferred_min_cross = child.transferred_min_size.cross(constants.dir);
-        let transferred_max_cross = child.transferred_max_size.cross(constants.dir);
+        let (transferred_min, transferred_max) = child.size_constraints_with_ratio(tree, constants);
+        let transferred_min_cross = transferred_min.cross(constants.dir);
+        let transferred_max_cross = transferred_max.cross(constants.dir);
 
         let child_cross = child
             .size
