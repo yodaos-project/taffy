@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- `TaffyTree` clears stale out-of-flow children when a containing block becomes a leaf or is hidden. This prevents pixel rounding from panicking after the last absolutely positioned child is removed.
+
 ## 0.16.0
 
 The MSRV for this release is 1.85, and Taffy now uses the 2024 edition.

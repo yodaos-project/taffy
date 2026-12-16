@@ -331,6 +331,55 @@ mod oof_hoisting {
         assert_eq!(tree.layout(abs).unwrap().location, Point { x: 15.0, y: 20.0 });
     }
 
+    #[test]
+    fn removing_the_last_absolute_child_clears_hoisted_children() {
+        for display in [Display::Block, Display::Flex, Display::Grid] {
+            let mut tree: TaffyTree<()> = TaffyTree::new();
+            tree.enable_rounding();
+            let parent =
+                tree.new_leaf(Style { display, position: Position::Relative, ..leaf_style(50.0, 50.0) }).unwrap();
+            let root = tree.new_with_children(leaf_style(200.0, 200.0), &[parent]).unwrap();
+
+            for detach_first in [false, true] {
+                let child = tree.new_leaf(Style { position: Position::Absolute, ..leaf_style(10.0, 10.0) }).unwrap();
+                tree.add_child(parent, child).unwrap();
+                tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+                assert_eq!(tree.hoisted_children(parent).unwrap(), &[child]);
+
+                if detach_first {
+                    tree.set_children(parent, &[]).unwrap();
+                }
+                tree.remove(child).unwrap();
+                tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+                assert!(tree.hoisted_children(parent).unwrap().is_empty(), "{display:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_a_containing_block_or_its_ancestor_clears_hoisted_children() {
+        for hide_ancestor in [false, true] {
+            let mut tree: TaffyTree<()> = TaffyTree::new();
+            let child = tree.new_leaf(Style { position: Position::Absolute, ..leaf_style(10.0, 10.0) }).unwrap();
+            let parent = tree
+                .new_with_children(Style { position: Position::Relative, ..leaf_style(50.0, 50.0) }, &[child])
+                .unwrap();
+            let root = tree.new_with_children(leaf_style(200.0, 200.0), &[parent]).unwrap();
+            tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+            assert_eq!(tree.hoisted_children(parent).unwrap(), &[child]);
+
+            let hidden = if hide_ancestor { root } else { parent };
+            let style = tree.style(hidden).unwrap().clone();
+            tree.set_style(hidden, Style { display: Display::None, ..style.clone() }).unwrap();
+            tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+            assert!(tree.hoisted_children(parent).unwrap().is_empty());
+
+            tree.set_style(hidden, style).unwrap();
+            tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+            assert_eq!(tree.hoisted_children(parent).unwrap(), &[child]);
+        }
+    }
+
     /// When the root's layout is served from the cache, the root positioning pass must not
     /// re-add fixed boxes to the root's (still valid) hoisted-children list.
     #[test]
