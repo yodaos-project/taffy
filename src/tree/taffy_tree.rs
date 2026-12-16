@@ -296,6 +296,7 @@ where
         // and thus that we should lay out this node using hidden layout regardless of it's own display style.
         if inputs.run_mode == RunMode::PerformHiddenLayout {
             debug_log!("HIDDEN");
+            self.clear_hoisted_children(node_id);
             // `round_layout` reaches out-of-flow boxes only through their containing block's
             // hoisted child list, and a box inside a hidden subtree is in no such list. Write the
             // final layout here so that it does not keep the layout from an earlier visible pass.
@@ -341,7 +342,13 @@ where
             // Only full layout passes run it: measure passes must not write hoisted box layouts
             // (which would not be rewritten if the final layout pass is a cache hit).
             if inputs.run_mode == RunMode::PerformLayout {
-                compute_oof_layout(tree, node_id, &mut output);
+                if output.oof_positioning_area.is_some() {
+                    compute_oof_layout(tree, node_id, &mut output);
+                } else {
+                    // A former containing block may now be a leaf or display: none.
+                    // Rounding must not follow its previous out-of-flow children.
+                    tree.clear_hoisted_children(node_id);
+                }
             }
 
             output
@@ -1160,6 +1167,26 @@ mod tests {
         // The root no longer has any children, so its height should shrink back to zero
         taffy.compute_layout(root, Size::MIN_CONTENT).unwrap();
         assert_eq!(taffy.layout(root).unwrap().size.height, 0f32);
+    }
+
+    #[test]
+    fn measuring_a_containing_block_preserves_hoisted_children() {
+        use crate::style::Position;
+
+        let mut tree: TaffyTree<()> = TaffyTree::new();
+        let child = tree.new_leaf(Style { position: Position::Absolute, ..Default::default() }).unwrap();
+        let root =
+            tree.new_with_children(Style { position: Position::Relative, ..Default::default() }, &[child]).unwrap();
+        tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        assert_eq!(tree.hoisted_children(root).unwrap(), &[child]);
+
+        tree.as_layout_tree().compute_child_layout(
+            root,
+            LayoutInput { run_mode: RunMode::ComputeSize, available_space: Size::MIN_CONTENT, ..LayoutInput::HIDDEN },
+        );
+        assert_eq!(tree.hoisted_children(root).unwrap(), &[child]);
+        tree.compute_layout(root, Size::MAX_CONTENT).unwrap();
+        assert_eq!(tree.hoisted_children(root).unwrap(), &[child]);
     }
 
     #[test]
