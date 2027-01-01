@@ -135,6 +135,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo build --no-default-features --features std,taffy_tree,grid,flexbox,block_layout
       - run: cargo test --tests --no-default-features --features std,taffy_tree,grid,flexbox,block_layout
+      - name: Check numeric and opaque dimensions in separate consumers
+        run: sh tests/dimension_serde/check.sh
 
   test-features-no-grid-nor-flexbox:
     name: "Test Suite [std (no algorithms)]"

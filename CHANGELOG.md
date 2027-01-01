@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- With `calc` disabled, `Dimension::length_percentage(fraction, offset)` combines a percentage and a signed length. Both terms resolve together when the percentage basis becomes definite. Exhaustive matches on `ExpandedDimension` in this configuration need to handle `LengthPercentage`.
+
 ### Fixed
 
+- Compact length deserialization checks the full tag word so a numeric offset cannot be mistaken for an ordinary length in a build with `calc` enabled.
 - `TaffyTree` clears stale out-of-flow children when a containing block becomes a leaf or is hidden. This prevents pixel rounding from panicking after the last absolutely positioned child is removed.
 
 ## 0.16.0
