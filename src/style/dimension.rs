@@ -387,6 +387,14 @@ impl FromCss for Dimension {
 from_str_from_css!(Dimension);
 
 impl Dimension {
+    /// A finite fraction of a definite percentage basis plus a finite signed length.
+    /// With no basis, both terms remain unresolved during intrinsic sizing.
+    #[cfg(not(feature = "calc"))]
+    #[inline(always)]
+    pub const fn length_percentage(fraction: f32, offset: f32) -> Self {
+        Self(CompactLength::length_percentage(fraction, offset))
+    }
+
     /// An absolute length in some abstract units. Users of Taffy may define what they correspond
     /// to in their application (pixels, logical pixels, mm, etc) as they see fit.
     #[inline(always)]
@@ -561,6 +569,10 @@ impl Dimension {
         match self.0.tag() {
             CompactLength::LENGTH_TAG => ExpandedDimension::Length(self.0.value()),
             CompactLength::PERCENT_TAG => ExpandedDimension::Percent(self.0.value()),
+            #[cfg(not(feature = "calc"))]
+            CompactLength::LENGTH_PERCENTAGE_TAG => {
+                ExpandedDimension::LengthPercentage(self.0.value(), self.0.offset())
+            }
             CompactLength::AUTO_TAG => ExpandedDimension::Auto,
             CompactLength::MIN_CONTENT_TAG => ExpandedDimension::MinContent,
             CompactLength::MAX_CONTENT_TAG => ExpandedDimension::MaxContent,
@@ -584,6 +596,9 @@ impl Dimension {
 /// [`From`] implementation.
 #[derive(Copy, Clone, PartialEq, Debug)]
 pub enum ExpandedDimension {
+    /// Percentage fraction and signed length, resolved together.
+    #[cfg(not(feature = "calc"))]
+    LengthPercentage(f32, f32),
     /// An absolute length (see [`Dimension::length`])
     Length(f32),
     /// A percentage length (see [`Dimension::percent`])
@@ -624,6 +639,8 @@ impl From<ExpandedDimension> for Dimension {
         match value {
             ExpandedDimension::Length(val) => Self::length(val),
             ExpandedDimension::Percent(val) => Self::percent(val),
+            #[cfg(not(feature = "calc"))]
+            ExpandedDimension::LengthPercentage(fraction, offset) => Self::length_percentage(fraction, offset),
             ExpandedDimension::Auto => Self::auto(),
             ExpandedDimension::MinContent => Self::min_content(),
             ExpandedDimension::MaxContent => Self::max_content(),
@@ -647,6 +664,10 @@ impl<'de> serde::Deserialize<'de> for Dimension {
         D: serde::Deserializer<'de>,
     {
         let inner = CompactLength::deserialize(deserializer)?;
+        #[cfg(not(feature = "calc"))]
+        if inner.tag() == CompactLength::LENGTH_PERCENTAGE_TAG {
+            return Ok(Self(inner));
+        }
         // Note: validation intentionally excludes the CALC_TAG as deserializing calc() values is not supported
         if matches!(
             inner.tag(),

@@ -87,11 +87,31 @@ impl CalcHandle {
 /// Integer-only storage when no calc handle can be constructed.
 #[cfg(not(feature = "calc"))]
 mod inner {
-    /// The numeric value occupies the high 32 bits and the tag the low byte.
+    /// The high word holds a number, the low word a tag or encoded length.
     #[derive(Copy, Clone, Debug, PartialEq)]
     pub(super) struct CompactLengthInner(u64);
 
     impl CompactLengthInner {
+        /// Ordinary tags use the low byte and leave the other 24 low bits
+        /// clear. Every finite f32 bit pattern is at most 0xff7f_ffff, so
+        /// adding 256 leaves room for the tags while retaining both numeric
+        /// terms exactly, including subnormal offsets.
+        const FIRST_OFFSET: u32 = 256;
+
+        /// Pack a percentage fraction and a finite signed offset.
+        #[inline(always)]
+        pub(super) const fn length_percentage(fraction: f32, offset: f32) -> Self {
+            assert!(fraction.is_finite() && offset.is_finite());
+            let low = offset.to_bits() + Self::FIRST_OFFSET;
+            Self((fraction.to_bits() as u64) << 32 | low as u64)
+        }
+
+        /// Decode the offset after checking the mixed dimension tag.
+        #[inline(always)]
+        pub(super) fn offset(self) -> f32 {
+            f32::from_bits((self.0 as u32) - Self::FIRST_OFFSET)
+        }
+
         /// Construct a length from a tag and numeric value.
         #[inline(always)]
         pub(super) const fn from_val(val: f32, tag: usize) -> Self {
@@ -104,10 +124,11 @@ mod inner {
             Self(tag as u64)
         }
 
-        /// Get the general tag (low 8 bits).
+        /// Get the ordinary tag or the tag for a numeric percentage with an offset.
         #[inline(always)]
         pub(super) fn tag(self) -> usize {
-            (self.0 & 0xff) as usize
+            let low = self.0 as u32;
+            if low < Self::FIRST_OFFSET { low as usize } else { super::CompactLength::LENGTH_PERCENTAGE_TAG }
         }
 
         /// Get the numeric value.
@@ -306,7 +327,9 @@ pub struct CompactLength(CompactLengthInner);
 
 /// Tag layout
 ///
-/// Tags are 8 bits. The low 3 bits are shared with pointer variants (such as `calc()`), which require
+/// Stored tags are 8 bits. Numeric mixed dimensions use the low word for the offset
+/// and synthesize a tag outside the byte range with the same low-bit flags.
+/// The low 3 bits are shared with pointer variants (such as `calc()`), which require
 /// an 8-byte aligned pointer and so always have those bits clear. They are assigned as follows:
 ///
 ///   - Bit 0 (`NON_POINTER_BIT`): set for every variant that is *not* a pointer. Pointer variants
@@ -343,6 +366,9 @@ impl CompactLength {
     pub const LENGTH_TAG: usize = 0b0000_0001;
     /// The tag indicating a percentage value
     pub const PERCENT_TAG: usize = 0b0000_0101;
+    /// Synthetic tag outside the stored byte range, with the percentage and non-pointer bits set.
+    #[cfg(not(feature = "calc"))]
+    pub(crate) const LENGTH_PERCENTAGE_TAG: usize = 0x100 | Self::PERCENT_TAG;
     /// The tag indicating an auto value
     pub const AUTO_TAG: usize = 0b0000_0011;
     /// The tag indicating an fr value
@@ -364,6 +390,20 @@ impl CompactLength {
 }
 
 impl CompactLength {
+    /// A percentage and a signed length, represented without an opaque calc handle.
+    #[cfg(not(feature = "calc"))]
+    #[inline(always)]
+    pub(crate) const fn length_percentage(fraction: f32, offset: f32) -> Self {
+        Self(CompactLengthInner::length_percentage(fraction, offset))
+    }
+
+    /// Absolute term of a mixed dimension.
+    #[cfg(not(feature = "calc"))]
+    #[inline(always)]
+    pub(crate) fn offset(self) -> f32 {
+        self.0.offset()
+    }
+
     /// An absolute length in some abstract units. Users of Taffy may define what they correspond
     /// to in their application (pixels, logical pixels, mm, etc) as they see fit.
     #[inline(always)]
@@ -647,6 +687,8 @@ impl CompactLength {
     ) -> Option<f32> {
         match self.tag() {
             CompactLength::PERCENT_TAG => Some(self.value() * parent_size),
+            #[cfg(not(feature = "calc"))]
+            Self::LENGTH_PERCENTAGE_TAG => Some((self.value() * parent_size + self.offset()).max(0.0)),
             #[cfg(feature = "calc")]
             _ if self.is_plain_calc() => Some(calc_resolver(self.0.calc_handle(), parent_size)),
             _ => None,
@@ -721,27 +763,35 @@ impl<'de> serde::Deserialize<'de> for CompactLength {
         D: serde::Deserializer<'de>,
     {
         let bits: u64 = u64::deserialize(deserializer)?;
-        let value = Self(CompactLengthInner::from_serialized(bits));
-        // Note: validation intentionally excludes the CALC_TAG as deserializing calc() values is not supported.
-        // All of the accepted tags have `NON_POINTER_BIT` set, so a calc() tag can never pass validation.
-        if matches!(
-            value.tag(),
-            CompactLength::LENGTH_TAG
-                | CompactLength::PERCENT_TAG
-                | CompactLength::AUTO_TAG
-                | CompactLength::MIN_CONTENT_TAG
-                | CompactLength::MAX_CONTENT_TAG
-                | CompactLength::FIT_CONTENT_KEYWORD_TAG
-                | CompactLength::FIT_CONTENT_PX_TAG
-                | CompactLength::FIT_CONTENT_PERCENT_TAG
-                | CompactLength::STRETCH_TAG
-                | CompactLength::CONTENT_TAG
-                | CompactLength::FR_TAG
-        ) {
-            Ok(value)
-        } else {
-            Err(serde::de::Error::custom("Cannot deserialize Calc value"))
+        // Validate the entire high word before constructing any pointer-backed
+        // storage. A numeric offset can end in the same byte as an ordinary
+        // tag, but no ordinary serialized tag uses more than one byte.
+        let tag = (bits >> 32) as usize;
+        let payload = bits as u32;
+        let valid = match tag {
+            Self::LENGTH_TAG
+            | Self::PERCENT_TAG
+            | Self::FIT_CONTENT_PX_TAG
+            | Self::FIT_CONTENT_PERCENT_TAG
+            | Self::FR_TAG => true,
+            Self::AUTO_TAG
+            | Self::MIN_CONTENT_TAG
+            | Self::MAX_CONTENT_TAG
+            | Self::FIT_CONTENT_KEYWORD_TAG
+            | Self::STRETCH_TAG
+            | Self::CONTENT_TAG => payload == 0,
+            #[cfg(not(feature = "calc"))]
+            _ if tag > u8::MAX as usize => {
+                let value = CompactLengthInner::from_serialized(bits);
+                value.value().is_finite() && value.offset().is_finite()
+            }
+            // Opaque calc handles are never serializable.
+            _ => false,
+        };
+        if !valid {
+            return Err(serde::de::Error::custom("Invalid or unsupported compact length"));
         }
+        Ok(Self(CompactLengthInner::from_serialized(bits)))
     }
 }
 
@@ -877,6 +927,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "calc")]
     fn calc_round_trips_pointer() {
         let boxed = Box::new(42u64);
         let ptr = CalcHandle::from_ptr(&*boxed as *const u64 as *const ());
@@ -912,6 +963,15 @@ mod tests {
         assert_eq!(core::mem::align_of::<CompactLength>(), core::mem::align_of::<*const ()>());
         assert_eq!(core::mem::size_of::<CalcHandle>(), 8);
         assert_eq!(core::mem::align_of::<CalcHandle>(), core::mem::align_of::<*const ()>());
+    }
+
+    #[test]
+    #[cfg(all(feature = "serde", feature = "calc"))]
+    fn numeric_offset_cannot_alias_a_stored_tag() {
+        // The low byte of the encoded offset for 8.000001 is LENGTH_TAG.
+        // The numeric build stores a fraction of 0.5 in the other word.
+        let bits = "4683744717328875520";
+        assert!(serde_json::from_str::<CompactLength>(bits).is_err());
     }
 
     #[test]

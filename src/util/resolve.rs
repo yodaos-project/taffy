@@ -66,6 +66,8 @@ impl MaybeResolve<Option<f32>, Option<f32>> for Dimension {
             CompactLength::CONTENT_TAG => None,
             CompactLength::LENGTH_TAG => Some(self.0.value()),
             CompactLength::PERCENT_TAG => context.map(|dim| dim * self.0.value()),
+            #[cfg(not(feature = "calc"))]
+            CompactLength::LENGTH_PERCENTAGE_TAG => context.and_then(|dim| self.0.resolved_percentage_size(dim, calc)),
             #[cfg(feature = "calc")]
             _ if self.0.is_plain_calc() => context.map(|dim| calc(self.0.calc_value(), dim)),
             // Intrinsic sizing keywords cannot be resolved to a definite size out of context.
